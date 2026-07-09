@@ -42,6 +42,8 @@ pub struct AppState {
     pub google_chat: Option<adapters::googlechat::GoogleChatAdapter>,
     #[cfg(feature = "wecom")]
     pub wecom: Option<adapters::wecom::WecomAdapter>,
+    #[cfg(feature = "jira")]
+    pub jira: Option<adapters::jira::JiraAdapter>,
     pub ws_token: Option<String>,
     pub event_tx: broadcast::Sender<String>,
     pub reply_token_cache: ReplyTokenCache,
@@ -78,6 +80,8 @@ impl AppState {
             google_chat: None,
             #[cfg(feature = "wecom")]
             wecom: None,
+            #[cfg(feature = "jira")]
+            jira: None,
             ws_token: None,
             event_tx,
             reply_token_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -162,6 +166,10 @@ impl AppState {
         let wecom = adapters::wecom::WecomConfig::from_env()
             .map(adapters::wecom::WecomAdapter::new);
 
+        // Jira
+        #[cfg(feature = "jira")]
+        let jira = adapters::jira::JiraConfig::from_env().map(adapters::jira::JiraAdapter::new);
+
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(30))
             .build()
@@ -184,6 +192,8 @@ impl AppState {
             google_chat,
             #[cfg(feature = "wecom")]
             wecom,
+            #[cfg(feature = "jira")]
+            jira,
             ws_token,
             event_tx,
             reply_token_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -419,6 +429,23 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
     #[cfg(not(feature = "wecom"))]
     let wecom: Option<()> = None;
 
+    // Jira adapter
+    #[cfg(feature = "jira")]
+    let jira = adapters::jira::JiraConfig::from_env().map(adapters::jira::JiraAdapter::new);
+    #[cfg(feature = "jira")]
+    if std::env::var("JIRA_BASE_URL").is_ok() && jira.is_none() {
+        anyhow::bail!(
+            "JIRA_BASE_URL is set but the jira adapter failed to configure — \
+             check JIRA_EMAIL, JIRA_API_TOKEN, JIRA_WEBHOOK_SECRET (and that \
+             JIRA_TRIGGER_WORDS is not empty)"
+        );
+    }
+    #[cfg(feature = "jira")]
+    if let Some(ref j) = jira {
+        info!(path = %j.config.webhook_path, "jira adapter enabled");
+        app = app.route(&j.config.webhook_path, post(adapters::jira::webhook));
+    }
+
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
@@ -445,6 +472,8 @@ pub async fn serve(config: ServeConfig) -> anyhow::Result<()> {
         google_chat,
         #[cfg(feature = "wecom")]
         wecom,
+        #[cfg(feature = "jira")]
+        jira,
         ws_token,
         event_tx,
         reply_token_cache,
@@ -650,6 +679,21 @@ async fn handle_oab_connection(state: Arc<AppState>, socket: axum::extract::ws::
                                     wecom.handle_reply(&reply, &state_for_recv.event_tx).await;
                                 } else {
                                     warn!("reply for wecom but adapter not configured");
+                                }
+                            }
+                            #[cfg(feature = "jira")]
+                            "jira" => {
+                                if let Some(ref jira) = state_for_recv.jira {
+                                    // Shared client: 30s timeout so a hung Jira call
+                                    // can't stall the sequential reply loop.
+                                    adapters::jira::handle_reply(
+                                        &reply,
+                                        jira,
+                                        &state_for_recv.client,
+                                    )
+                                    .await;
+                                } else {
+                                    warn!("reply for jira but adapter not configured");
                                 }
                             }
                             other => warn!(platform = other, "unknown reply platform"),

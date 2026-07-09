@@ -35,10 +35,12 @@ urlencoding = "2"
 wiremock = "0.6"
 
 [features]
-default = ["telegram", "line", "feishu", "googlechat", "wecom", "teams"]
+default = ["telegram", "line", "feishu", "googlechat", "wecom", "teams", "jira"]
 telegram = []
 line = []
 feishu = []
 googlechat = []
 wecom = []
 teams = []
+# jira reuses feishu's DedupeCache for webhook redelivery dedup
+jira = ["feishu"]

@@ -89,6 +89,17 @@ impl UnifiedGatewayAdapter {
                     .await;
                 }
             }
+            #[cfg(feature = "jira")]
+            "jira" => {
+                if let Some(ref jira) = self.gw_state.jira {
+                    openab_gateway::adapters::jira::handle_reply(
+                        reply,
+                        jira,
+                        &self.gw_state.client,
+                    )
+                    .await;
+                }
+            }
             other => {
                 tracing::warn!(platform = other, "unified adapter: unknown platform, cannot route reply");
             }

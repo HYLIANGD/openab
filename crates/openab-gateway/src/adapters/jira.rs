@@ -88,15 +88,30 @@ impl JiraConfig {
     }
 }
 
+/// Live "status comment" mirroring the agent's reaction set for one trigger.
+/// Jira has no message reactions, so 👀/⚡/👍 land in a dedicated comment that
+/// is edited in place and deleted when the last reaction is removed.
+struct ReactionState {
+    comment_id: String,
+    emojis: Vec<String>,
+    created: std::time::Instant,
+}
+
 pub struct JiraAdapter {
     pub config: JiraConfig,
     pub dedupe: DedupeCache,
+    /// key: "<issue_key>:<trigger comment id>"
+    reactions: std::sync::Mutex<std::collections::HashMap<String, ReactionState>>,
 }
 
 impl JiraAdapter {
     pub fn new(config: JiraConfig) -> Self {
         let dedupe = DedupeCache::new(config.dedupe_ttl_secs);
-        Self { config, dedupe }
+        Self {
+            config,
+            dedupe,
+            reactions: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
     }
 }
 
@@ -327,12 +342,13 @@ impl JiraClient {
         Ok(resp.json().await?)
     }
 
+    /// Returns the created comment id (empty string if Jira's response omits it).
     pub async fn add_comment(
         &self,
         client: &reqwest::Client,
         key: &str,
         body: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<String> {
         validate_issue_key(key)?;
         let url = format!("{}/rest/api/2/issue/{key}/comment", self.base_url);
         let resp = self
@@ -342,6 +358,49 @@ impl JiraClient {
             .await?;
         if !resp.status().is_success() {
             return Err(http_error(&format!("add_comment {key}"), resp).await);
+        }
+        let json: serde_json::Value = resp.json().await.unwrap_or_default();
+        Ok(json["id"].as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn update_comment(
+        &self,
+        client: &reqwest::Client,
+        key: &str,
+        comment_id: &str,
+        body: &str,
+    ) -> anyhow::Result<()> {
+        validate_issue_key(key)?;
+        validate_issue_key(comment_id)?; // same charset rule guards the URL path
+        let url = format!("{}/rest/api/2/issue/{key}/comment/{comment_id}", self.base_url);
+        let resp = client
+            .put(&url)
+            .basic_auth(&self.email, Some(&self.api_token))
+            .json(&serde_json::json!({ "body": body }))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(http_error(&format!("update_comment {key}/{comment_id}"), resp).await);
+        }
+        Ok(())
+    }
+
+    pub async fn delete_comment(
+        &self,
+        client: &reqwest::Client,
+        key: &str,
+        comment_id: &str,
+    ) -> anyhow::Result<()> {
+        validate_issue_key(key)?;
+        validate_issue_key(comment_id)?;
+        let url = format!("{}/rest/api/2/issue/{key}/comment/{comment_id}", self.base_url);
+        let resp = client
+            .delete(&url)
+            .basic_auth(&self.email, Some(&self.api_token))
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            return Err(http_error(&format!("delete_comment {key}/{comment_id}"), resp).await);
         }
         Ok(())
     }
@@ -644,9 +703,15 @@ async fn process_trigger(
 // --- Reply handling ---
 
 pub async fn handle_reply(reply: &GatewayReply, adapter: &JiraAdapter, http: &reqwest::Client) {
-    // Reaction/topic commands have no Jira equivalent — ignore, like LINE does.
-    if reply.command.is_some() {
-        return;
+    match reply.command.as_deref() {
+        // Discord-style status reactions → mirrored as an edited-in-place comment.
+        Some("add_reaction") | Some("remove_reaction") => {
+            handle_reaction(reply, adapter, http).await;
+            return;
+        }
+        // Other commands (create_topic, …) have no Jira equivalent — ignore, like LINE does.
+        Some(_) => return,
+        None => {}
     }
     let Some(issue_key) = reply.channel.thread_id.as_deref() else {
         warn!(channel = %reply.channel.id, "jira reply missing thread_id (issue key), dropping");
@@ -693,6 +758,94 @@ pub async fn handle_reply(reply: &GatewayReply, adapter: &JiraAdapter, http: &re
             }
             Err(e) => error!(issue = %issue_key, err = %e, "jira transition failed"),
         }
+    }
+}
+
+/// What the reaction state machine decided to do, resolved while holding the
+/// lock; the HTTP call happens after release.
+enum ReactionAction {
+    Create,
+    Update(String, String),
+    Delete(String),
+    Nothing,
+}
+
+async fn handle_reaction(reply: &GatewayReply, adapter: &JiraAdapter, http: &reqwest::Client) {
+    let Some(issue_key) = reply.channel.thread_id.as_deref() else {
+        return;
+    };
+    let emoji = reply.content.text.trim().to_string();
+    if emoji.is_empty() {
+        return;
+    }
+    let is_add = reply.command.as_deref() == Some("add_reaction");
+    let key = format!("{issue_key}:{}", reply.reply_to);
+
+    let action = {
+        let mut map = adapter.reactions.lock().unwrap_or_else(|e| e.into_inner());
+        // Bounded memory: sweep abandoned entries (e.g. a flow that died mid-turn).
+        if map.len() > 500 {
+            map.retain(|_, s| s.created.elapsed().as_secs() < 3600);
+        }
+        match map.get_mut(&key) {
+            None if is_add => ReactionAction::Create,
+            None => ReactionAction::Nothing,
+            Some(st) => {
+                if is_add {
+                    if st.emojis.contains(&emoji) {
+                        return; // duplicate add — comment already shows it
+                    }
+                    st.emojis.push(emoji.clone());
+                } else {
+                    let before = st.emojis.len();
+                    st.emojis.retain(|e| e != &emoji);
+                    if st.emojis.len() == before {
+                        return; // removing something we never showed
+                    }
+                }
+                if st.emojis.is_empty() {
+                    let id = st.comment_id.clone();
+                    map.remove(&key);
+                    ReactionAction::Delete(id)
+                } else {
+                    ReactionAction::Update(st.comment_id.clone(), st.emojis.join(" "))
+                }
+            }
+        }
+    };
+
+    let client = JiraClient::new(
+        adapter.config.base_url.clone(),
+        adapter.config.email.clone(),
+        adapter.config.api_token.clone(),
+    );
+    match action {
+        ReactionAction::Create => match client.add_comment(http, issue_key, &emoji).await {
+            Ok(id) if !id.is_empty() => {
+                let mut map = adapter.reactions.lock().unwrap_or_else(|e| e.into_inner());
+                map.insert(
+                    key,
+                    ReactionState {
+                        comment_id: id,
+                        emojis: vec![emoji],
+                        created: std::time::Instant::now(),
+                    },
+                );
+            }
+            Ok(_) => warn!(issue = %issue_key, "jira status comment created but no id returned"),
+            Err(e) => warn!(issue = %issue_key, err = %e, "jira status comment create failed"),
+        },
+        ReactionAction::Update(id, body) => {
+            if let Err(e) = client.update_comment(http, issue_key, &id, &body).await {
+                warn!(issue = %issue_key, err = %e, "jira status comment update failed");
+            }
+        }
+        ReactionAction::Delete(id) => {
+            if let Err(e) = client.delete_comment(http, issue_key, &id).await {
+                warn!(issue = %issue_key, err = %e, "jira status comment delete failed");
+            }
+        }
+        ReactionAction::Nothing => {}
     }
 }
 
@@ -1360,12 +1513,94 @@ mod tests {
             .await;
         let adapter = JiraAdapter::new(test_config(&server.uri(), None));
 
-        // command replies (reactions/topics) don't map to Jira
-        let mut r = jira_reply(Some("PROJ-1"), "👀");
+        // non-reaction commands (topics) don't map to Jira
+        let mut r = jira_reply(Some("PROJ-1"), "topic name");
+        r.command = Some("create_topic".into());
+        handle_reply(&r, &adapter, &reqwest::Client::new()).await;
+
+        // no thread_id → no issue key → nothing to do (text and reaction alike)
+        handle_reply(&jira_reply(None, "text"), &adapter, &reqwest::Client::new()).await;
+        let mut r = jira_reply(None, "👀");
         r.command = Some("add_reaction".into());
         handle_reply(&r, &adapter, &reqwest::Client::new()).await;
 
-        // no thread_id → no issue key → nothing to do
-        handle_reply(&jira_reply(None, "text"), &adapter, &reqwest::Client::new()).await;
+        // remove_reaction with no prior status comment → nothing to do
+        let mut r = jira_reply(Some("PROJ-1"), "👀");
+        r.command = Some("remove_reaction".into());
+        handle_reply(&r, &adapter, &reqwest::Client::new()).await;
+    }
+
+    fn reaction_reply(cmd: &str, emoji: &str) -> GatewayReply {
+        let mut r = jira_reply(Some("PROJ-1"), emoji);
+        r.command = Some(cmd.into());
+        r.reply_to = "trig-1".into();
+        r
+    }
+
+    #[tokio::test]
+    async fn reactions_lifecycle_status_comment() {
+        let server = MockServer::start().await;
+        // 1st add_reaction → create status comment, remember its id
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment"))
+            .and(body_json(serde_json::json!({"body": "👀"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "900"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // 2nd add_reaction → edit the same comment in place
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment/900"))
+            .and(body_json(serde_json::json!({"body": "👀 ⚡"})))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // remove 👀 → edit again
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment/900"))
+            .and(body_json(serde_json::json!({"body": "⚡"})))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // remove ⚡ (last) → delete the status comment
+        Mock::given(method("DELETE"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment/900"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let adapter = JiraAdapter::new(test_config(&server.uri(), None));
+        let client = reqwest::Client::new();
+        handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
+        handle_reply(&reaction_reply("add_reaction", "⚡"), &adapter, &client).await;
+        handle_reply(&reaction_reply("remove_reaction", "👀"), &adapter, &client).await;
+        handle_reply(&reaction_reply("remove_reaction", "⚡"), &adapter, &client).await;
+
+        // after full removal the state is gone: another remove is a no-op
+        handle_reply(&reaction_reply("remove_reaction", "⚡"), &adapter, &client).await;
+    }
+
+    #[tokio::test]
+    async fn reaction_duplicate_add_is_idempotent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "901"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0) // same emoji again → no edit
+            .mount(&server)
+            .await;
+
+        let adapter = JiraAdapter::new(test_config(&server.uri(), None));
+        let client = reqwest::Client::new();
+        handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
+        handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
     }
 }

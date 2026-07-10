@@ -88,20 +88,32 @@ impl JiraConfig {
     }
 }
 
-/// Live "status comment" mirroring the agent's reaction set for one trigger.
-/// Jira has no message reactions, so 👀/⚡/👍 land in a dedicated comment that
-/// is edited in place and deleted when the last reaction is removed.
+/// Live "status comment" mirroring the agent's reaction set for one turn.
+/// Jira has no message reactions, so 👀/⚡ land in a dedicated comment that is
+/// edited in place; the final text reply then REPLACES that comment's body
+/// (one comment per turn, Discord edit-streaming feel).
 struct ReactionState {
     comment_id: String,
     emojis: Vec<String>,
     created: std::time::Instant,
 }
 
+/// Post-reply grace window during which reaction commands are swallowed —
+/// core sends its "done" choreography (👍 + mood) AFTER the reply, which
+/// would otherwise spawn a fresh status comment.
+const REACTION_SWALLOW_SECS: u64 = 30;
+
+enum ReactionSlot {
+    Active(ReactionState),
+    /// A reply just consumed the status comment at this instant.
+    Consumed(std::time::Instant),
+}
+
 pub struct JiraAdapter {
     pub config: JiraConfig,
     pub dedupe: DedupeCache,
-    /// key: "<issue_key>:<trigger comment id>"
-    reactions: std::sync::Mutex<std::collections::HashMap<String, ReactionState>>,
+    /// key: issue key (turns are serialized per issue by core's dispatcher)
+    reactions: std::sync::Mutex<std::collections::HashMap<String, ReactionSlot>>,
 }
 
 impl JiraAdapter {
@@ -728,16 +740,33 @@ pub async fn handle_reply(reply: &GatewayReply, adapter: &JiraAdapter, http: &re
     );
 
     if !text.is_empty() {
-        let mut result = client.add_comment(http, issue_key, &text).await;
+        // Consume the live status comment: the reply replaces its body so one
+        // turn produces exactly one comment (👀 → … → final answer). The
+        // Consumed marker swallows core's post-reply 👍/mood choreography.
+        let status_comment = {
+            let mut map = adapter.reactions.lock().unwrap_or_else(|e| e.into_inner());
+            match map.insert(
+                issue_key.to_string(),
+                ReactionSlot::Consumed(std::time::Instant::now()),
+            ) {
+                Some(ReactionSlot::Active(st)) => Some(st.comment_id),
+                _ => None,
+            }
+        };
+
+        let mut result = match &status_comment {
+            Some(id) => client.update_comment(http, issue_key, id, &text).await,
+            None => client.add_comment(http, issue_key, &text).await.map(|_| ()),
+        };
         if let Err(ref e) = result {
-            warn!(issue = %issue_key, err = %e, "jira add_comment failed, retrying once");
-            result = client.add_comment(http, issue_key, &text).await;
+            warn!(issue = %issue_key, err = %e, "jira reply delivery failed, retrying as new comment");
+            result = client.add_comment(http, issue_key, &text).await.map(|_| ());
         }
         if let Err(e) = result {
-            error!(issue = %issue_key, err = %e, "jira add_comment failed twice, dropping reply");
+            error!(issue = %issue_key, err = %e, "jira reply failed twice, dropping");
             return; // don't transition an issue whose reply never landed
         }
-        info!(issue = %issue_key, "gateway → jira comment");
+        info!(issue = %issue_key, edited_status = status_comment.is_some(), "gateway → jira comment");
     }
 
     if let Some(name) = transition {
@@ -779,18 +808,30 @@ async fn handle_reaction(reply: &GatewayReply, adapter: &JiraAdapter, http: &req
         return;
     }
     let is_add = reply.command.as_deref() == Some("add_reaction");
-    let key = format!("{issue_key}:{}", reply.reply_to);
+    let key = issue_key.to_string();
 
     let action = {
         let mut map = adapter.reactions.lock().unwrap_or_else(|e| e.into_inner());
         // Bounded memory: sweep abandoned entries (e.g. a flow that died mid-turn).
         if map.len() > 500 {
-            map.retain(|_, s| s.created.elapsed().as_secs() < 3600);
+            map.retain(|_, s| match s {
+                ReactionSlot::Active(st) => st.created.elapsed().as_secs() < 3600,
+                ReactionSlot::Consumed(t) => t.elapsed().as_secs() < REACTION_SWALLOW_SECS,
+            });
         }
         match map.get_mut(&key) {
-            None if is_add => ReactionAction::Create,
-            None => ReactionAction::Nothing,
-            Some(st) => {
+            // Post-reply choreography (👍/mood) inside the grace window → swallow.
+            Some(ReactionSlot::Consumed(t)) if t.elapsed().as_secs() < REACTION_SWALLOW_SECS => {
+                return;
+            }
+            Some(ReactionSlot::Consumed(_)) | None => {
+                if is_add {
+                    ReactionAction::Create
+                } else {
+                    ReactionAction::Nothing
+                }
+            }
+            Some(ReactionSlot::Active(st)) => {
                 if is_add {
                     if st.emojis.contains(&emoji) {
                         return; // duplicate add — comment already shows it
@@ -825,11 +866,11 @@ async fn handle_reaction(reply: &GatewayReply, adapter: &JiraAdapter, http: &req
                 let mut map = adapter.reactions.lock().unwrap_or_else(|e| e.into_inner());
                 map.insert(
                     key,
-                    ReactionState {
+                    ReactionSlot::Active(ReactionState {
                         comment_id: id,
                         emojis: vec![emoji],
                         created: std::time::Instant::now(),
-                    },
+                    }),
                 );
             }
             Ok(_) => warn!(issue = %issue_key, "jira status comment created but no id returned"),
@@ -1602,5 +1643,73 @@ mod tests {
         let client = reqwest::Client::new();
         handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
         handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
+    }
+
+    #[tokio::test]
+    async fn reply_consumes_status_comment_and_swallows_post_reply_reactions() {
+        let server = MockServer::start().await;
+        // status comment created by first reaction
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment"))
+            .and(body_json(serde_json::json!({"body": "👀"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "950"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // the text reply EDITS the status comment in place instead of posting a new one
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment/950"))
+            .and(body_json(serde_json::json!({"body": "分析完成,結論如下。"})))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // catch-all: no OTHER comment may be created and nothing deleted
+        Mock::given(method("DELETE"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let adapter = JiraAdapter::new(test_config(&server.uri(), None));
+        let client = reqwest::Client::new();
+        handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
+        handle_reply(&jira_reply(Some("PROJ-1"), "分析完成,結論如下。"), &adapter, &client).await;
+        // core's post-reply choreography (👍 + mood) arrives late → swallowed, no new comment
+        handle_reply(&reaction_reply("add_reaction", "👍"), &adapter, &client).await;
+        handle_reply(&reaction_reply("remove_reaction", "👀"), &adapter, &client).await;
+        handle_reply(&reaction_reply("add_reaction", "😊"), &adapter, &client).await;
+    }
+
+    #[tokio::test]
+    async fn reply_update_failure_falls_back_to_new_comment() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment"))
+            .and(body_json(serde_json::json!({"body": "👀"})))
+            .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({"id": "960"})))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // status comment was deleted by a human mid-turn → edit 404s
+        Mock::given(method("PUT"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment/960"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+        // fallback: reply lands as a fresh comment
+        Mock::given(method("POST"))
+            .and(path("/rest/api/2/issue/PROJ-1/comment"))
+            .and(body_json(serde_json::json!({"body": "回覆內容"})))
+            .respond_with(ResponseTemplate::new(201).set_body_string("{}"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let adapter = JiraAdapter::new(test_config(&server.uri(), None));
+        let client = reqwest::Client::new();
+        handle_reply(&reaction_reply("add_reaction", "👀"), &adapter, &client).await;
+        handle_reply(&jira_reply(Some("PROJ-1"), "回覆內容"), &adapter, &client).await;
     }
 }

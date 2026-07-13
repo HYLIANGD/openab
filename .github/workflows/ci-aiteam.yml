@@ -1,0 +1,23 @@
+name: '[CI] aiteam gateway tests'
+on:
+  pull_request:
+    paths:
+    - 'crates/openab-gateway/**'
+    - 'src/**'
+    - 'Cargo.toml'
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@stable
+    - uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # v2.8.1
+    - name: Test gateway crate
+      run: cargo test -p openab-gateway
+    - name: Clippy
+      run: cargo clippy -p openab-gateway --all-targets -- -D warnings

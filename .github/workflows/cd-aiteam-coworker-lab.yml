@@ -1,0 +1,52 @@
+name: '[CD] aiteam-coworker lab'
+on:
+  push:
+    branches:
+    - 'lab/aiteam-coworker'
+
+env:
+  GATEWAY_IMAGE: ghcr.io/104corp/openab-gateway
+  CLAUDE_IMAGE: ghcr.io/104corp/openab-claude
+  GITOPS_VALUES: github.com/104corp/k8s-aiteam-apps/blob/main/aiteam-coworker/overlays/lab/lab.values.yaml
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+    - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        persist-credentials: false
+    - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+    - uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Build & push gateway image
+      run: |
+        docker buildx build \
+          --file Dockerfile.gateway \
+          --platform linux/amd64 \
+          --tag "$GATEWAY_IMAGE:${{ github.sha }}" \
+          --label "org.opencontainers.image.source=https://github.com/104corp/openab" \
+          --push .
+
+    - name: Build & push claude image
+      run: |
+        docker buildx build \
+          --file Dockerfile.claude \
+          --platform linux/amd64 \
+          --tag "$CLAUDE_IMAGE:${{ github.sha }}" \
+          --label "org.opencontainers.image.source=https://github.com/104corp/openab" \
+          --push .
+
+    - name: Deploy to lab (bump both image tags in GitOps repo)
+      run: |
+        ./scripts/deploy.sh commit "$GITOPS_VALUES" "$GATEWAY_IMAGE" "${{ github.sha }}" "" lab
+        ./scripts/deploy.sh commit "$GITOPS_VALUES" "$CLAUDE_IMAGE" "${{ github.sha }}" "" lab
+      env:
+        GH_TOKEN: ${{ secrets.K8S_AUTOBOT_GH_TOKEN }}

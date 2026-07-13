@@ -330,6 +330,12 @@ impl AcpConnection {
     ) -> Result<Self> {
         info!(cmd = command, ?args, cwd = working_dir, "spawning agent");
 
+        // A missing working_dir makes spawn fail with a misleading ENOENT
+        // (fresh volumes in containerized deployments start empty).
+        if let Err(e) = std::fs::create_dir_all(working_dir) {
+            tracing::warn!(cwd = working_dir, err = %e, "could not create agent working_dir");
+        }
+
         let mut cmd = tokio::process::Command::new(command);
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
